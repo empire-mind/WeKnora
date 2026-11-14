@@ -48,10 +48,8 @@ func resolveRerankModelID(
 		logger.Warnf(ctx, "Rerank model auto-detection failed: %v", err)
 		return "", "", nil
 	}
-	for _, model := range models {
-		if model != nil && model.Type == types.ModelTypeRerank {
-			return model.ID, types.RerankModelSourceAuto, nil
-		}
+	if model := types.PickDefaultModel(models, types.ModelTypeRerank); model != nil {
+		return model.ID, types.RerankModelSourceAuto, nil
 	}
 	return "", "", nil
 }
@@ -129,14 +127,15 @@ func (s *knowledgeBaseService) HybridSearchWithRerank(ctx context.Context,
 		diag.Outcome = types.RerankOutcomeNoCandidates
 		return out, nil
 	}
-	pool := chunks[:min(len(chunks), max(topK, types.DefaultRetrievalTopK))]
-	candidates, err := s.processSearchResults(ctx, pool, true)
+	pool := chunks[:min(len(chunks), maxRetrievalPoolSize)]
+	candidates, err := s.processSearchResults(ctx, pool, max(topK, types.DefaultRetrievalTopK), true)
 	if err != nil {
 		return nil, err
 	}
 	diag.CandidateCount = len(candidates)
 
-	final := s.rerankCandidates(modelCtx, modelID, params.QueryText, candidates, threshold, topK, diag)
+	final := s.rerankCandidates(modelCtx, modelID, params.QueryText, candidates, threshold, topK,
+		reranking.ImageKeepScoreFor(params.VectorThreshold), diag)
 	diag.ResultCount = len(final)
 	logger.Infof(ctx, "Hybrid search rerank: kb=%s model=%s(%s) outcome=%s candidates=%d results=%d",
 		secutils.SanitizeForLog(id), modelID, modelSource, diag.Outcome, len(candidates), len(final))
@@ -161,6 +160,7 @@ func (s *knowledgeBaseService) rerankCandidates(
 	candidates []*types.SearchResult,
 	threshold float64,
 	topK int,
+	imageKeepScore float64,
 	diag *types.RerankDiagnostics,
 ) []*types.SearchResult {
 	retrievalOrder := candidates[:min(len(candidates), topK)]
@@ -179,11 +179,14 @@ func (s *knowledgeBaseService) rerankCandidates(
 		diag.Error = err.Error()
 		return retrievalOrder
 	}
+	s.markSkipGeneratedQuestions(ctx, candidates)
 
 	res := reranking.Rerank(ctx, model, query, candidates, reranking.Options{
 		Threshold:        threshold,
 		TopK:             topK,
 		FallbackMinScore: reranking.DefaultFallbackMinScore,
+		LoadImage:        s.ReadChunkImage,
+		ImageKeepScore:   imageKeepScore,
 	})
 	modelSource := diag.ModelSource
 	*diag = res.Diagnostics
@@ -220,7 +223,7 @@ func (s *knowledgeBaseService) enrichRerankedResults(
 		rerankedByID[r.ID] = r
 	}
 
-	enriched, err := s.processSearchResults(ctx, primary, false)
+	enriched, err := s.processSearchResults(ctx, primary, len(primary), false)
 	if err != nil {
 		return nil, err
 	}

@@ -17,13 +17,15 @@ type App struct {
 	apiLanBaseURL string
 	listenPublic  bool
 	shutdownCh    chan struct{}
+	shutdownDone  chan struct{}
 	pickingDir    atomic.Bool
 }
 
 // NewApp creates a new App application struct.
 func NewApp() *App {
 	return &App{
-		shutdownCh: make(chan struct{}, 1),
+		shutdownCh:   make(chan struct{}, 1),
+		shutdownDone: make(chan struct{}),
 	}
 }
 
@@ -33,7 +35,11 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
-	a.shutdownCh <- struct{}{}
+	select {
+	case a.shutdownCh <- struct{}{}:
+	default:
+	}
+	<-a.shutdownDone
 }
 
 // GetAPIBaseURL returns the local HTTP base URL for REST API calls (e.g. http://127.0.0.1:PORT/api/v1).
@@ -97,8 +103,7 @@ func (a *App) GetApprovalMode() string {
 	return LoadApprovalMode()
 }
 
-// SetApprovalMode persists the approval mode. Unshipped modes ("ask", "full")
-// are rejected; currently only "auto" can be stored.
+// SetApprovalMode persists the default approval mode ("ask" or "auto").
 func (a *App) SetApprovalMode(mode string) error {
 	return SaveApprovalMode(mode)
 }

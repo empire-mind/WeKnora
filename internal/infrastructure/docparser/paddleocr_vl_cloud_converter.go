@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -23,28 +22,37 @@ const (
 	paddleOCRVLCloudDefaultBaseURL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
 	paddleOCRVLCloudDefaultModel   = "PaddleOCR-VL-1.6"
 	paddleOCRVLCloudPollInterval   = 5 * time.Second
-	paddleOCRVLCloudTimeout        = 600 * time.Second
+	// paddleOCRVLCloudTimeout bounds how long one job is polled;
+	// WEKNORA_PADDLEOCR_VL_CLOUD_TIMEOUT overrides it for documents that take
+	// longer, mirroring WEKNORA_MINERU_CLOUD_TIMEOUT on the MinerU cloud reader.
+	paddleOCRVLCloudTimeout = 600 * time.Second
 )
 
 // PaddleOCRVLCloudReader calls the PaddleOCR-VL AI Studio cloud API.
 // Flow: POST /jobs (multipart) → poll GET /jobs/{id} → download result JSONL,
 // then fetch each referenced image URL.
 type PaddleOCRVLCloudReader struct {
-	token    string
-	baseURL  string
-	model    string
-	useSeal  bool
-	useChart bool
+	token        string
+	baseURL      string
+	model        string
+	useSeal      bool
+	useChart     bool
+	timeout      time.Duration
+	pollInterval time.Duration
 }
 
 // NewPaddleOCRVLCloudReader creates a reader from ParserEngineOverrides.
 func NewPaddleOCRVLCloudReader(overrides map[string]string) *PaddleOCRVLCloudReader {
 	return &PaddleOCRVLCloudReader{
-		token:    strings.TrimSpace(overrides["paddleocr_vl_cloud_token"]),
-		baseURL:  strings.TrimRight(stringOr(overrides["paddleocr_vl_cloud_base_url"], paddleOCRVLCloudDefaultBaseURL), "/"),
-		model:    stringOr(overrides["paddleocr_vl_cloud_model"], paddleOCRVLCloudDefaultModel),
-		useSeal:  parseBoolOr(overrides["paddleocr_vl_cloud_use_seal_recognition"], true),
-		useChart: parseBoolOr(overrides["paddleocr_vl_cloud_use_chart_recognition"], false),
+		token: strings.TrimSpace(overrides["paddleocr_vl_cloud_token"]),
+		baseURL: strings.TrimRight(stringOr(
+			overrides["paddleocr_vl_cloud_base_url"], paddleOCRVLCloudDefaultBaseURL,
+		), "/"),
+		model:        stringOr(overrides["paddleocr_vl_cloud_model"], paddleOCRVLCloudDefaultModel),
+		useSeal:      parseBoolOr(overrides["paddleocr_vl_cloud_use_seal_recognition"], true),
+		useChart:     parseBoolOr(overrides["paddleocr_vl_cloud_use_chart_recognition"], false),
+		timeout:      requestTimeoutFromEnv("WEKNORA_PADDLEOCR_VL_CLOUD_TIMEOUT", paddleOCRVLCloudTimeout),
+		pollInterval: paddleOCRVLCloudPollInterval,
 	}
 }
 
@@ -151,9 +159,14 @@ func (c *PaddleOCRVLCloudReader) submitJob(ctx context.Context, req *types.ReadR
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("API status %d: %s", resp.StatusCode, string(respBody))
+		preview := readErrorPreview(resp.Body)
+		return "", fmt.Errorf("API status %d: %s", resp.StatusCode, preview)
+	}
+
+	respBody, err := readCapped(resp.Body, maxJSONResponseBytes)
+	if err != nil {
+		return "", fmt.Errorf("read response body: %w", err)
 	}
 
 	var result paddleOCRVLCloudSubmitResponse
@@ -185,7 +198,7 @@ type paddleOCRVLCloudPollResponse struct {
 }
 
 func (c *PaddleOCRVLCloudReader) pollJob(ctx context.Context, jobID string) (string, error) {
-	deadline := time.Now().Add(paddleOCRVLCloudTimeout)
+	deadline := time.Now().Add(c.timeout)
 	pollCount := 0
 	url := c.baseURL + "/" + jobID
 
@@ -209,22 +222,29 @@ func (c *PaddleOCRVLCloudReader) pollJob(ctx context.Context, jobID string) (str
 		resp, err := client.Do(httpReq)
 		if err != nil {
 			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] poll #%d failed: %v", pollCount, err)
-			sleepCtx(ctx, paddleOCRVLCloudPollInterval)
+			sleepCtx(ctx, c.pollInterval)
 			continue
 		}
-		respBody, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-
 		if resp.StatusCode != http.StatusOK {
-			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] poll #%d status %d: %s", pollCount, resp.StatusCode, string(respBody))
-			sleepCtx(ctx, paddleOCRVLCloudPollInterval)
+			preview := readErrorPreview(resp.Body)
+			_ = resp.Body.Close()
+			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] poll #%d status %d: %s",
+				pollCount, resp.StatusCode, preview)
+			sleepCtx(ctx, c.pollInterval)
+			continue
+		}
+		respBody, err := readCapped(resp.Body, maxJSONResponseBytes)
+		_ = resp.Body.Close()
+		if err != nil {
+			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] poll #%d read error: %v", pollCount, err)
+			sleepCtx(ctx, c.pollInterval)
 			continue
 		}
 
 		var pollResp paddleOCRVLCloudPollResponse
 		if err := json.Unmarshal(respBody, &pollResp); err != nil {
 			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] poll #%d decode error: %v", pollCount, err)
-			sleepCtx(ctx, paddleOCRVLCloudPollInterval)
+			sleepCtx(ctx, c.pollInterval)
 			continue
 		}
 
@@ -244,10 +264,10 @@ func (c *PaddleOCRVLCloudReader) pollJob(ctx context.Context, jobID string) (str
 			return "", fmt.Errorf("task failed: %s", pollResp.Data.ErrorMsg)
 		}
 
-		sleepCtx(ctx, paddleOCRVLCloudPollInterval)
+		sleepCtx(ctx, c.pollInterval)
 	}
 
-	return "", fmt.Errorf("task timed out after %d polls", pollCount)
+	return "", fmt.Errorf("PaddleOCR-VL Cloud task timed out after %s (%d polls)", c.timeout, pollCount)
 }
 
 // --- result parsing ---
@@ -271,7 +291,7 @@ func (c *PaddleOCRVLCloudReader) fetchResults(jsonlURL string) (string, map[stri
 	if resp.StatusCode != http.StatusOK {
 		return "", nil, nil, fmt.Errorf("download jsonl status %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := readCapped(resp.Body, maxResultResponseBytes)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("read jsonl body: %w", err)
 	}
@@ -327,7 +347,10 @@ func (c *PaddleOCRVLCloudReader) downloadImages(mdContent string, imagesURL map[
 			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] download image %s: %v", ipath, err)
 			continue
 		}
-		imgBytes, err := io.ReadAll(resp.Body)
+		// A per-page crop, so the remote-image cap is the right ceiling rather
+		// than the JSON one, and image_resolver.go already applies that same
+		// cap to the images it fetches.
+		imgBytes, err := readCapped(resp.Body, maxRemoteImageSize)
 		resp.Body.Close()
 		if err != nil || resp.StatusCode != http.StatusOK {
 			logger.Errorf(context.Background(), "[PaddleOCR-VL Cloud] read image %s status=%d err=%v", ipath, resp.StatusCode, err)

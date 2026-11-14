@@ -1037,3 +1037,93 @@ func TestTaskPendingOps_DrainUnclaimedAndReleaseRollsBackOnReleaseFailure(t *tes
 	require.NoError(t, db.Model(&types.TaskPendingOp{}).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
 }
+
+func TestTaskPendingOps_DiscardUnclaimedPreservesLiveKeys(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	discarder, ok := repo.(interfaces.TaskPendingOpsDiscarder)
+	require.True(t, ok)
+	ctx := context.Background()
+	for _, op := range []*types.TaskPendingOp{
+		wikiLane("kb-1", "retract", "k-unclaimed"),
+		wikiLane("kb-1", "ingest", "k-unclaimed"),
+		wikiLane("kb-1", "retract", "k-stale"),
+		wikiLane("kb-1", "retract", "k-live"),
+		wikiLane("kb-1", "ingest", "k-live"),
+		wikiLane("kb-1", "ingest", "k-other-op"),
+		wikiLane("kb-2", "retract", "k-other-kb"),
+	} {
+		require.NoError(t, repo.Enqueue(ctx, op))
+	}
+	staleBefore := time.Now().Add(-time.Hour)
+	require.NoError(t, db.Exec(
+		`UPDATE task_pending_ops SET claimed_at = ? WHERE dedup_key = 'k-stale'`,
+		staleBefore.Add(-time.Minute),
+	).Error)
+	require.NoError(t, db.Exec(
+		`UPDATE task_pending_ops SET claimed_at = ? WHERE dedup_key = 'k-live' AND op = 'retract'`,
+		time.Now(),
+	).Error)
+
+	require.NoError(t, discarder.DiscardUnclaimed(
+		ctx, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "retract", staleBefore,
+	))
+
+	var rows []types.TaskPendingOp
+	require.NoError(t, db.Where("task_type = ? AND scope = ?", types.TypeWikiIngest, types.TaskScopeKnowledgeBase).
+		Order("scope_id, id").Find(&rows).Error)
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.ScopeID+"/"+row.Op+"/"+row.DedupKey)
+	}
+	assert.Equal(t, []string{
+		"kb-1/ingest/k-unclaimed",
+		"kb-1/retract/k-live",
+		"kb-1/ingest/k-live",
+		"kb-1/ingest/k-other-op",
+		"kb-2/retract/k-other-kb",
+	}, got)
+
+	assert.Error(t, discarder.DiscardUnclaimed(ctx, "", types.TaskScopeKnowledgeBase, "kb-1", "retract", staleBefore))
+}
+
+func TestTaskPendingOps_ClaimableCountMatchesClaimBatch(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	counter := repo.(interfaces.TaskPendingOpsClaimableCounter)
+	ctx := context.Background()
+	staleBefore := time.Now().Add(-time.Hour)
+	for _, key := range []string{"ready", "ready", "stale", "stale", "busy", "busy"} {
+		require.NoError(t, repo.Enqueue(ctx,
+			makePendingOp("wiki:ingest", "knowledge_base", "kb-1", "ingest", key, nil)))
+	}
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("dedup_key = ?", "stale").
+		Update("claimed_at", staleBefore.Add(-time.Second)).Error)
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("dedup_key = ?", "busy").
+		Update("claimed_at", time.Now()).Error)
+	// An unclaimed late sibling of a busy key is not eligible on its own.
+	require.NoError(t, repo.Enqueue(ctx,
+		makePendingOp("wiki:ingest", "knowledge_base", "kb-1", "retract", "busy", nil)))
+	// Identical keys in another tuple must not exclude the ready document.
+	other := makePendingOp("wiki:ingest", "knowledge_base", "other-kb", "ingest", "ready", nil)
+	require.NoError(t, repo.Enqueue(ctx, other))
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("scope_id = ?", "other-kb").
+		Update("claimed_at", time.Now()).Error)
+	n, err := counter.ClaimableCount(ctx, "wiki:ingest", "knowledge_base", "kb-1", staleBefore)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+	rows, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb-1", 2, staleBefore)
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	keys := map[string]bool{}
+	for _, row := range rows {
+		keys[row.DedupKey] = true
+	}
+	require.Len(t, keys, int(n))
+	n, err = counter.ClaimableCount(ctx, "wiki:ingest", "knowledge_base", "kb-1", staleBefore)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	pending, err := repo.PendingCount(ctx, "wiki:ingest", "knowledge_base", "kb-1")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), pending, "crash recovery must still see claimed rows")
+}
